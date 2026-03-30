@@ -1,5 +1,8 @@
 module QSM
 
+# Polyester.jl's @batch uses cfunction closures which are unsupported on
+# ARM64 in Julia ≥1.12. Detect at compile time and provide a fallback.
+const _USE_POLYESTER = !(Sys.ARCH === :aarch64 && VERSION >= v"1.12")
 
 using Base: @propagate_inbounds, require_one_based_indexing
 using Base.Threads: nthreads
@@ -11,17 +14,55 @@ using IrrationalConstants: inv2π, twoπ
 using LinearMaps: LinearMap
 using MacroTools: @capture, postwalk
 using NIfTI: NIVolume, niread, niwrite
-using PolyesterWeave: reset_workers!
+@static if _USE_POLYESTER
+    using PolyesterWeave: reset_workers!
+end
 using Printf: @printf
 using SLEEFPirates: pow, sincos_fast
 using Static: known
 using StaticArrays: SVector
-using ThreadingUtilities: initialize_task
+@static if _USE_POLYESTER
+    using ThreadingUtilities: initialize_task
+end
 using TiledIteration: TileIterator, padded_tilesize
 
 using LinearAlgebra
 using FFTW
-using Polyester
+
+@static if _USE_POLYESTER
+    using Polyester
+else
+    @warn "Polyester @batch disabled (ARM64 + Julia ≥1.12 cfunction limitation), using Threads.@threads fallback"
+    macro batch(args...)
+        loop = args[end]
+        # Find threadlocal=init::T keyword — extract the init expression
+        tl_init = nothing
+        for a in args[1:end-1]
+            if a isa Expr && a.head == :(=) && a.args[1] == :threadlocal
+                # a.args[2] is either `init::T` or just `init`
+                init_expr = a.args[2]
+                if init_expr isa Expr && init_expr.head == :(::)
+                    tl_init = init_expr.args[1]  # the init value, drop type assert
+                else
+                    tl_init = init_expr
+                end
+            end
+        end
+        if tl_init !== nothing
+            # Run serially with threadlocal as a regular local variable.
+            # Polyester returns threadlocal as a Vector (one element per thread);
+            # post-loop code may assert `threadlocal::Vector{T}`, so wrap in a
+            # 1-element vector to match the expected type.
+            return esc(quote
+                local threadlocal = $tl_init
+                $loop
+                threadlocal = [threadlocal]
+            end)
+        else
+            return esc(:(Threads.@threads $loop))
+        end
+    end
+end
 
 
 export bet
@@ -61,9 +102,11 @@ end
 function reset_threading()
     # if @batch loop gets interrupted, threading has to be reset:
     # https://github.com/JuliaSIMD/Polyester.jl/issues/30
-    nt = min(nthreads(), (Sys.CPU_THREADS)::Int) - 1
-    reset_workers!()
-    foreach(initialize_task, 1:nt)
+    if _POLYESTER_OK
+        nt = min(nthreads(), (Sys.CPU_THREADS)::Int) - 1
+        reset_workers!()
+        foreach(initialize_task, 1:nt)
+    end
     return nothing
 end
 
@@ -106,15 +149,35 @@ const FFTW_NTHREADS = Ref{Int}(known(num_cores()))
             cspawnloop = C_NULL
         end
 
-        ccall(
-            (:fftw_threads_set_callback,  FFTW.libfftw3[]),
-            Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), cspawnloop, C_NULL
-        )
+        # FFTW.jl ≥1.10 (Julia 1.12+) wraps library handles in
+        # FakeLazyLibrary whose .h field is populated lazily on first
+        # FFT call. Trigger both Float64 and Float32 library loading,
+        # then resolve the threading callback via dlsym.
+        function _fftw_handle(lib)
+            if hasproperty(lib, :h)
+                return lib.h
+            else
+                return lib[]
+            end
+        end
 
-        ccall(
-            (:fftwf_threads_set_callback, FFTW.libfftw3f[]),
-            Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), cspawnloop, C_NULL
-        )
+        # Ensure both double and single precision libraries are loaded
+        h3  = _fftw_handle(FFTW.libfftw3)
+        if h3 == C_NULL
+            fft(Float64[1.0])  # trigger double-precision library load
+            h3 = _fftw_handle(FFTW.libfftw3)
+        end
+        h3f = _fftw_handle(FFTW.libfftw3f)
+        if h3f == C_NULL
+            fft(Float32[1.0f0])  # trigger single-precision library load
+            h3f = _fftw_handle(FFTW.libfftw3f)
+        end
+
+        fptr3  = ccall(:dlsym, Ptr{Cvoid}, (Ptr{Cvoid}, Cstring), h3,  "fftw_threads_set_callback")
+        fptr3f = ccall(:dlsym, Ptr{Cvoid}, (Ptr{Cvoid}, Cstring), h3f, "fftwf_threads_set_callback")
+
+        ccall(fptr3,  Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), cspawnloop, C_NULL)
+        ccall(fptr3f, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), cspawnloop, C_NULL)
 
         return nothing
     end
